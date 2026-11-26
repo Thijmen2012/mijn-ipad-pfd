@@ -1,0 +1,164 @@
+name: Bouw PFD voor iPad
+on: workflow_dispatch
+permissions: {}
+jobs:
+  ipa:
+    runs-on: macos-latest
+    steps:
+      - name: Compileer native app
+        run: |
+          set -euo pipefail
+          mkdir -p Payload/PFD.app
+          cat > PFD.swift <<'SWIFT'
+          import SwiftUI
+          import UIKit
+
+          @main
+          struct PFDApp: App {
+              var body: some Scene { WindowGroup { Viewer() } }
+          }
+
+          struct Viewer: View {
+              @AppStorage("pc") private var host = ""
+              @State private var code = ""
+              @State private var active = false
+              @State private var picture: UIImage?
+              @State private var status = ""
+              @State private var controls = false
+              @Environment(\.scenePhase) private var phase
+
+              var body: some View {
+                  ZStack {
+                      Color.black.ignoresSafeArea()
+                      if active {
+                          if let picture {
+                              Image(uiImage: picture).resizable().scaledToFit().ignoresSafeArea()
+                          } else {
+                              Text(status).foregroundStyle(.white)
+                          }
+                          Color.clear.contentShape(Rectangle()).onTapGesture { controls.toggle() }
+                          if controls || picture == nil {
+                              VStack { Spacer(); Button("Verbinding sluiten") { active = false } }
+                                  .buttonStyle(.borderedProminent).padding()
+                          }
+                      } else {
+                          VStack(alignment: .leading, spacing: 18) {
+                              Text("Airbus PFD").font(.largeTitle.bold()).foregroundStyle(.white)
+                              TextField("IPv4-adres van je pc", text: $host).keyboardType(.decimalPad)
+                              SecureField("8-cijferige code", text: $code).keyboardType(.numberPad)
+                              Button("Verbind") { status = "Verbindenâ€¦"; controls = false; active = true }
+                                  .buttonStyle(.borderedProminent).disabled(!validAddress || code.count != 8)
+                              Text(status).foregroundStyle(.white)
+                          }.textFieldStyle(.roundedBorder).frame(maxWidth: 360).padding()
+                      }
+                  }
+                  .statusBarHidden(active)
+                  .task(id: active) {
+                      if active { await receive() } else { picture = nil }
+                  }
+                  .onChange(of: active) { UIApplication.shared.isIdleTimerDisabled = $0 }
+                  .onChange(of: phase) { if $0 == .background { active = false } }
+              }
+
+              private var validAddress: Bool {
+                  let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+                  return parts.count == 4 && parts.allSatisfy { UInt8($0) != nil && $0.allSatisfy { $0.isNumber } }
+              }
+
+              @MainActor private func receive() async {
+                  guard let url = URL(string: "http://\(host):8765/pfd") else { active = false; return }
+                  var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
+                  request.setValue(code, forHTTPHeaderField: "X-Code")
+                  let session = URLSession(configuration: .ephemeral)
+                  defer { session.invalidateAndCancel() }
+                  do {
+                      while !Task.isCancelled {
+                          let (data, response) = try await session.data(for: request)
+                          try Task.checkCancellation()
+                          switch (response as? HTTPURLResponse)?.statusCode {
+                          case 200:
+                              guard let image = UIImage(data: data) else { throw URLError(.cannotDecodeContentData) }
+                              picture = image
+                              try await Task.sleep(nanoseconds: 12_000_000)
+                          case 204:
+                              picture = nil; status = "Wachten op het PFD-vensterâ€¦"
+                              try await Task.sleep(nanoseconds: 250_000_000)
+                          case 403:
+                              status = "Controleer de code in het venster van de pc-zender."
+                              active = false; return
+                          default: throw URLError(.badServerResponse)
+                          }
+                      }
+                  } catch {
+                      if !Task.isCancelled {
+                          status = "Verbinding verbroken. Controleer het pc-adres, de zender en de toestemming voor lokaal netwerk."
+                          active = false
+                      }
+                  }
+              }
+          }
+          SWIFT
+          cat > Payload/PFD.app/Info.plist <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>CFBundleDisplayName</key>
+          	<string>Airbus PFD</string>
+          	<key>CFBundleExecutable</key>
+          	<string>PFD</string>
+          	<key>CFBundleIdentifier</key>
+          	<string>local.simviewer.pfd</string>
+          	<key>CFBundleInfoDictionaryVersion</key>
+          	<string>6.0</string>
+          	<key>CFBundleName</key>
+          	<string>PFD</string>
+          	<key>CFBundlePackageType</key>
+          	<string>APPL</string>
+          	<key>CFBundleShortVersionString</key>
+          	<string>1.0</string>
+          	<key>CFBundleSupportedPlatforms</key>
+          	<array>
+          		<string>iPhoneOS</string>
+          	</array>
+          	<key>CFBundleVersion</key>
+          	<string>1</string>
+          	<key>LSRequiresIPhoneOS</key>
+          	<true/>
+          	<key>MinimumOSVersion</key>
+          	<string>17.0</string>
+          	<key>NSAppTransportSecurity</key>
+          	<dict>
+          		<key>NSAllowsArbitraryLoads</key>
+          		<true/>
+          		<key>NSAllowsLocalNetworking</key>
+          		<true/>
+          	</dict>
+          	<key>NSLocalNetworkUsageDescription</key>
+          	<string>PFD ontvangt het cockpitbeeld van je eigen sim-pc.</string>
+          	<key>UIDeviceFamily</key>
+          	<array>
+          		<integer>2</integer>
+          	</array>
+          	<key>UILaunchScreen</key>
+          	<dict/>
+          	<key>UISupportedInterfaceOrientations</key>
+          	<array>
+          		<string>UIInterfaceOrientationPortrait</string>
+          		<string>UIInterfaceOrientationLandscapeLeft</string>
+          		<string>UIInterfaceOrientationLandscapeRight</string>
+          		<string>UIInterfaceOrientationPortraitUpsideDown</string>
+          	</array>
+          </dict>
+          </plist>
+          PLIST
+          xcrun --sdk iphoneos swiftc -swift-version 5 -parse-as-library -O -target arm64-apple-ios17.0 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" PFD.swift -o Payload/PFD.app/PFD
+          plutil -lint Payload/PFD.app/Info.plist
+          file Payload/PFD.app/PFD | grep arm64
+          ditto -c -k --keepParent Payload PFD.ipa
+          unzip -t PFD.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PFD-iPadOS17
+          path: PFD.ipa
+          if-no-files-found: error
